@@ -56,6 +56,8 @@ enum SpircError {
     FailedDealerSetup,
     #[error("unknown endpoint: {0:#?}")]
     UnknownEndpoint(serde_json::Value),
+    #[error("Spotify Connect needs a Premium account")]
+    PremiumRequired,
 }
 
 impl From<SpircError> for Error {
@@ -65,6 +67,7 @@ impl From<SpircError> for Error {
             NoData | NoUri(_) => Error::unavailable(err),
             InvalidUri(_) | FailedDealerSetup => Error::aborted(err),
             UnknownEndpoint(_) => Error::unimplemented(err),
+            PremiumRequired => Error::permission_denied(err),
         }
     }
 }
@@ -154,6 +157,9 @@ pub struct Spirc {
 impl Spirc {
     /// Initializes a new spotify connect device
     ///
+    /// Fails for accounts without Premium. The session stays usable, so an application can also
+    /// connect it first, check [`Session::is_premium`] and only then call this.
+    ///
     /// The returned tuple consists out of a handle to the [`Spirc`] that
     /// can control the local connect device when active. And a [`Future`]
     /// which represents the [`Spirc`] event loop that processes the whole
@@ -220,7 +226,13 @@ impl Spirc {
         let _ = session.spclient().client_token().await?;
 
         // Connect *after* all message listeners are registered
-        session.connect(credentials, true).await?;
+        // An application may have connected already, to learn what kind of account it is.
+        if !session.is_connected() {
+            session.connect(credentials, true).await?;
+        }
+        if session.is_premium() == Some(false) {
+            return Err(SpircError::PremiumRequired.into());
+        }
 
         // pre-acquire access_token (we need to be authenticated to retrieve a token)
         let _ = session.login5().auth_token().await?;
@@ -546,8 +558,12 @@ impl SpircTask {
                 },
                 cmd = async { commands?.recv().await }, if commands.is_some() && self.connect_established => if let Some(cmd) = cmd {
                     if let Err(e) = self.handle_command(cmd).await {
-                        debug!("could not dispatch command: {e}");
+                        warn!("could not dispatch command: {e}");
                     }
+                } else {
+                    // Every `Spirc` is gone. Without this the loop would spin.
+                    self.handle_pause();
+                    self.shutdown = true;
                 },
                 event = async { player_events?.recv().await }, if player_events.is_some() => if let Some(event) = event {
                     if let Err(e) = self.handle_player_event(event) {
@@ -762,7 +778,10 @@ impl SpircTask {
             SpircCommand::RepeatTrack(repeat) => self.handle_repeat_track(repeat),
             SpircCommand::SetPosition(position) => self.handle_seek(position),
             SpircCommand::SetVolume(volume) => self.set_volume(volume),
-            SpircCommand::Load(command) => self.handle_load(command, None, None).await?,
+            SpircCommand::Load(command) => {
+                self.handle_load(command, None, None).await?;
+                return self.notify().await;
+            }
             SpircCommand::AddToQueue(uri) => self.handle_add_to_queue(uri).await,
             SpircCommand::ClearQueue => {
                 self.connect_state.clear_queue()?;
@@ -770,7 +789,10 @@ impl SpircTask {
             }
         };
 
-        self.notify().await
+        // Commands can come in quick succession, from a held key for example. Spotify only needs
+        // to hear about the state they end in.
+        self.update_state = true;
+        Ok(())
     }
 
     fn handle_player_event(&mut self, event: PlayerEvent) -> Result<(), Error> {

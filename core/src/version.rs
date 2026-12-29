@@ -1,20 +1,20 @@
 /// Version string of the form "librespot-\<sha\>"
-pub const VERSION_STRING: &str = concat!("librespot-", env!("VERGEN_GIT_SHA"));
+pub const VERSION_STRING: &str = "librespot-15e02e8";
 
-/// Generate a timestamp string representing the build date (UTC).
-pub const BUILD_DATE: &str = env!("VERGEN_BUILD_DATE");
+/// The date this fork last took changes from upstream.
+pub const BUILD_DATE: &str = COMMIT_DATE;
 
-/// Short sha of the latest git commit.
-pub const SHA_SHORT: &str = env!("VERGEN_GIT_SHA");
+/// Short sha of the upstream commit this fork is based on.
+pub const SHA_SHORT: &str = "15e02e8";
 
-/// Date of the latest git commit.
-pub const COMMIT_DATE: &str = env!("VERGEN_GIT_COMMIT_DATE");
+/// Date of that commit.
+pub const COMMIT_DATE: &str = "2026-11-07";
 
 /// Librespot crate version.
 pub const SEMVER: &str = env!("CARGO_PKG_VERSION");
 
-/// A random build id.
-pub const BUILD_ID: &str = env!("LIBRESPOT_BUILD_ID");
+/// Identifies the build to Spotify. Upstream uses eight random characters.
+pub const BUILD_ID: &str = "mscclnt1";
 
 /// The protocol version of the Spotify desktop client.
 pub const SPOTIFY_VERSION: u64 = 124200290;

@@ -221,6 +221,11 @@ impl HttpClient {
         }
     }
 
+    pub async fn get(&self, url: &str) -> Result<Bytes, Error> {
+        let request = Request::builder().uri(url).body(Bytes::new())?;
+        self.request_body(request).await
+    }
+
     pub async fn request_body(&self, req: Request<Bytes>) -> Result<Bytes, Error> {
         let response = self.request(req).await?;
         Ok(response.into_body().collect().await?.to_bytes())

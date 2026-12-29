@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fmt::Write,
     time::{Duration, SystemTime},
 };
@@ -21,6 +22,7 @@ use crate::{
         extended_metadata::BatchedEntityRequest,
         extended_metadata::{BatchedExtensionResponse, EntityRequest, ExtensionQuery},
         extension_kind::ExtensionKind,
+        identity::UserProfileUpdateRequest,
     },
     token::Token,
     util,
@@ -37,7 +39,7 @@ use hyper::{
 use hyper_util::client::legacy::ResponseFuture;
 use protobuf::{Enum, EnumOrUnknown, Message, MessageFull};
 use rand::RngCore;
-use serde::Serialize;
+use serde::{Deserialize, Deserializer, Serialize};
 use sysinfo::System;
 use thiserror::Error;
 
@@ -109,6 +111,86 @@ impl Default for RequestOptions {
 #[derive(Debug, Serialize)]
 pub struct TransferRequest {
     pub transfer_options: TransferOptions,
+}
+
+/// Spotify's answer to an uploaded image: what to call it when putting it to use.
+#[derive(Debug, Deserialize)]
+struct UploadedImage {
+    #[serde(rename = "uploadToken")]
+    upload_token: String,
+}
+
+#[derive(Serialize)]
+struct CollectionPageRequest<'a> {
+    username: &'a str,
+    set: &'a str,
+    pagination_token: &'a str,
+    limit: u32,
+}
+
+/// Part of what a person has saved.
+#[derive(Debug, Deserialize)]
+pub struct CollectionPage {
+    #[serde(default)]
+    pub items: Vec<CollectionItem>,
+    /// Absent or empty on the last page.
+    #[serde(default, alias = "nextPageToken")]
+    pub next_page_token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CollectionItem {
+    pub uri: String,
+    /// In seconds since 1970.
+    #[serde(default, alias = "addedAt", deserialize_with = "number_or_text")]
+    pub added_at: i64,
+    #[serde(default, alias = "isRemoved")]
+    pub is_removed: bool,
+}
+
+/// Spotify writes large numbers as text in JSON.
+fn number_or_text<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i64, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Number(i64),
+        Text(String),
+    }
+    match Value::deserialize(deserializer)? {
+        Value::Number(number) => Ok(number),
+        Value::Text(text) => text.parse().map_err(serde::de::Error::custom),
+    }
+}
+
+fn metadata_by_uri(response: BatchedExtensionResponse) -> HashMap<String, Bytes> {
+    response
+        .extended_metadata
+        .into_iter()
+        .flat_map(|array| array.extension_data)
+        .filter_map(|mut entity| {
+            let data = entity.extension_data.take()?;
+            (!data.value.is_empty()).then(|| (entity.entity_uri, Bytes::from(data.value)))
+        })
+        .collect()
+}
+
+fn profile_image_endpoint(username: &str) -> String {
+    format!("/identity/v3/profile-image/{}", escape_username(username))
+}
+
+/// Makes a username fit for a path, where a space cannot be a plus.
+fn escape_username(username: &str) -> String {
+    let escaped: String = form_urlencoded::byte_serialize(username.as_bytes()).collect();
+    escaped.replace('+', "%20")
+}
+
+/// A change of nothing but the name.
+fn profile_name_update(name: &str) -> UserProfileUpdateRequest {
+    let mut update = UserProfileUpdateRequest::new();
+    update.mask.mut_or_insert_default().paths = vec!["name".to_owned()];
+    let profile = update.user_profile.mut_or_insert_default();
+    profile.name.mut_or_insert_default().value = name.to_owned();
+    update
 }
 
 impl SpClient {
@@ -622,6 +704,95 @@ impl SpClient {
         }
     }
 
+    /// Gets the metadata of many entities at once, by URI. Those Spotify has nothing for are left
+    /// out.
+    pub async fn get_metadata_batch(
+        &self,
+        kind: ExtensionKind,
+        uris: &[String],
+    ) -> Result<HashMap<String, Bytes>, Error> {
+        let entity_request = uris
+            .iter()
+            .map(|uri| EntityRequest {
+                entity_uri: uri.clone(),
+                query: vec![ExtensionQuery {
+                    extension_kind: EnumOrUnknown::new(kind),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .collect();
+        let response = self
+            .get_extended_metadata(BatchedEntityRequest {
+                entity_request,
+                ..Default::default()
+            })
+            .await?;
+        Ok(metadata_by_uri(response))
+    }
+
+    /// Gets a page of what the person has saved, to be called again with the token it returns.
+    ///
+    /// Known sets are `collection` for songs and albums, `artist` and `show`.
+    pub async fn get_collection_page(
+        &self,
+        set: &str,
+        page_token: Option<&str>,
+        limit: u32,
+    ) -> Result<CollectionPage, Error> {
+        let request = CollectionPageRequest {
+            username: &self.session().username(),
+            set,
+            pagination_token: page_token.unwrap_or_default(),
+            limit,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let response = self
+            .request_with_options(
+                &Method::POST,
+                "/collection/v2/paging",
+                Some(headers),
+                Some(&serde_json::to_vec(&request)?),
+                &NO_METRICS_AND_SALT,
+            )
+            .await?;
+        Ok(serde_json::from_slice(&response)?)
+    }
+
+    /// Runs one of the queries behind Spotify's own apps, such as a search.
+    ///
+    /// The service only knows queries by the hash of their text. Spotify changes a hash along with
+    /// its query, after which the old one fails with [`ErrorKind::FailedPrecondition`].
+    pub async fn run_query(
+        &self,
+        name: &str,
+        hash: &str,
+        variables: serde_json::Value,
+    ) -> SpClientResult {
+        let request = serde_json::json!({
+            "operationName": name,
+            "variables": variables,
+            "extensions": { "persistedQuery": { "version": 1, "sha256Hash": hash } },
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let options = RequestOptions {
+            base_url: Some("https://api-partner.spotify.com"),
+            ..NO_METRICS_AND_SALT
+        };
+        self.request_with_options(
+            &Method::POST,
+            "/pathfinder/v2/query",
+            Some(headers),
+            Some(&serde_json::to_vec(&request)?),
+            &options,
+        )
+        .await
+    }
+
     pub async fn get_track_metadata(&self, track_uri: &SpotifyUri) -> SpClientResult {
         self.get_metadata(ExtensionKind::TRACK_V4, track_uri).await
     }
@@ -711,6 +882,64 @@ impl SpClient {
 
         self.request_as_json(&Method::GET, &endpoint, None, None)
             .await
+    }
+
+    /// Replaces the picture on the account's profile, for everyone to see.
+    ///
+    /// Spotify's own apps send a JPEG or PNG of at least 300 by 300 pixels and at most 10 MB.
+    pub async fn set_profile_image(&self, image: &[u8], content_type: &str) -> Result<(), Error> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_str(content_type)?);
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let options = RequestOptions {
+            base_url: Some("https://image-upload.spotify.com"),
+            ..NO_METRICS_AND_SALT
+        };
+        let response = self
+            .request_with_options(
+                &Method::POST,
+                "/v4/user-profile",
+                Some(headers),
+                Some(image),
+                &options,
+            )
+            .await?;
+        let UploadedImage { upload_token } = serde_json::from_slice(&response)?;
+
+        let endpoint = profile_image_endpoint(&self.session().username());
+        self.request_with_options(
+            &Method::POST,
+            &format!("{endpoint}/{upload_token}"),
+            None,
+            None,
+            &NO_METRICS_AND_SALT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Changes the name shown on the account's profile. The username stays what it is.
+    ///
+    /// Spotify's own apps allow up to 32 characters.
+    pub async fn set_profile_name(&self, name: &str) -> Result<(), Error> {
+        let username = escape_username(&self.session().username());
+        self.request_with_protobuf_and_options(
+            &Method::POST,
+            &format!("/identity/v3/user/username/{username}"),
+            None,
+            &profile_name_update(name),
+            &NO_METRICS_AND_SALT,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Removes the picture from the account's profile.
+    pub async fn remove_profile_image(&self) -> Result<(), Error> {
+        let endpoint = profile_image_endpoint(&self.session().username());
+        self.request_with_options(&Method::DELETE, &endpoint, None, None, &NO_METRICS_AND_SALT)
+            .await?;
+        Ok(())
     }
 
     pub async fn get_radio_for_track(&self, track_uri: &SpotifyUri) -> SpClientResult {
@@ -956,5 +1185,47 @@ impl SpClient {
             &NO_METRICS_AND_SALT,
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_username_is_escaped_in_the_profile_image_address() {
+        assert_eq!(
+            profile_image_endpoint("a b/c"),
+            "/identity/v3/profile-image/a%20b%2Fc"
+        );
+    }
+
+    #[test]
+    fn a_collection_page_is_read_however_it_is_written() {
+        let page: CollectionPage = serde_json::from_str(
+            r#"{"items":[{"uri":"spotify:track:a","added_at":"5"}],"next_page_token":"t"}"#,
+        )
+        .unwrap();
+        assert_eq!(page.items[0].added_at, 5);
+        assert!(!page.items[0].is_removed);
+        assert_eq!(page.next_page_token.as_deref(), Some("t"));
+
+        let page: CollectionPage =
+            serde_json::from_str(r#"{"items":[{"uri":"u","addedAt":5,"isRemoved":true}]}"#)
+                .unwrap();
+        assert!(page.items[0].is_removed && page.items[0].added_at == 5);
+        assert!(page.next_page_token.is_none());
+    }
+
+    #[test]
+    fn a_name_update_is_sent_the_way_the_web_player_does() {
+        let sent = profile_name_update("Ann").write_to_bytes().unwrap();
+        assert_eq!(sent, b"\x0a\x06\x0a\x04name\x12\x07\x12\x05\x0a\x03Ann");
+    }
+
+    #[test]
+    fn an_upload_is_answered_with_a_token() {
+        let answer: UploadedImage = serde_json::from_str(r#"{"uploadToken":"abc"}"#).unwrap();
+        assert_eq!(answer.upload_token, "abc");
     }
 }

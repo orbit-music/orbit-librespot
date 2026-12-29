@@ -15,6 +15,7 @@ use url::Url;
 
 use crate::{Error, authentication::Credentials, packet::PacketType, version};
 
+use crate::protocol::authentication::{APWelcome, ClientResponseEncrypted, CpuFamily, Os};
 use crate::protocol::keyexchange::{APLoginFailed, ErrorCode};
 
 pub type Transport = Framed<TcpStream, ApCodec>;
@@ -44,6 +45,21 @@ pub enum AuthenticationError {
     Packet(u8),
     #[error("transport returned no data")]
     Transport,
+}
+
+impl AuthenticationError {
+    /// Whether these credentials do not work, so only signing in again can help.
+    pub fn is_bad_credentials(&self) -> bool {
+        matches!(
+            self,
+            Self::LoginFailed(ErrorCode::BadCredentials | ErrorCode::CouldNotValidateCredentials)
+        )
+    }
+
+    /// Whether the account is fine but has no Premium subscription.
+    pub fn is_premium_required(&self) -> bool {
+        matches!(self, Self::LoginFailed(ErrorCode::PremiumAccountRequired))
+    }
 }
 
 impl From<AuthenticationError> for Error {
@@ -95,13 +111,8 @@ pub async fn connect_with_retry(
     }
 }
 
-pub async fn authenticate(
-    transport: &mut Transport,
-    credentials: Credentials,
-    device_id: &str,
-) -> Result<Credentials, Error> {
-    use crate::protocol::authentication::{APWelcome, ClientResponseEncrypted, CpuFamily, Os};
-
+/// Presents this program as the desktop client the handshake already announced.
+fn login_packet(credentials: Credentials, device_id: &str) -> ClientResponseEncrypted {
     let cpu_family = match std::env::consts::ARCH {
         "blackfin" => CpuFamily::CPU_BLACKFIN,
         "arm" | "aarch64" => CpuFamily::CPU_ARM,
@@ -122,7 +133,8 @@ pub async fn authenticate(
         "linux" => Os::OS_LINUX,
         "macos" => Os::OS_OSX,
         "windows" => Os::OS_WINDOWS,
-        _ => Os::OS_UNKNOWN,
+        // The handshake announces Linux for these too.
+        _ => Os::OS_LINUX,
     };
 
     let mut packet = ClientResponseEncrypted::new();
@@ -158,11 +170,25 @@ pub async fn authenticate(
         .mut_or_insert_default()
         .set_device_id(device_id.to_string());
     packet.set_version_string(format!("librespot {}", version::SEMVER));
+    packet
+        .client_info
+        .mut_or_insert_default()
+        .set_limited(false);
+    packet
+}
+
+pub async fn authenticate(
+    transport: &mut Transport,
+    credentials: Credentials,
+    device_id: &str,
+) -> Result<Credentials, Error> {
+    let auth_type = credentials.auth_type;
+    let packet = login_packet(credentials, device_id);
 
     let cmd = PacketType::Login;
     let data = packet.write_to_bytes()?;
 
-    debug!("Authenticating with AP using {:?}", credentials.auth_type);
+    debug!("Authenticating with AP using {auth_type:?}");
     transport.send((cmd as u8, data)).await?;
     let (cmd, data) = transport
         .next()
@@ -191,4 +217,21 @@ pub async fn authenticate(
         }
     };
     Ok(result?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logs_in_as_a_full_desktop_client() {
+        let packet = login_packet(Credentials::with_access_token("token"), "device");
+        let sent = packet.write_to_bytes().unwrap();
+        let packet = ClientResponseEncrypted::parse_from_bytes(&sent).unwrap();
+
+        assert!(packet.client_info.has_limited() && !packet.client_info.limited());
+        assert_ne!(packet.system_info.os(), Os::OS_UNKNOWN);
+        assert_eq!(packet.system_info.device_id(), "device");
+        assert_eq!(packet.login_credentials.auth_data(), b"token");
+    }
 }

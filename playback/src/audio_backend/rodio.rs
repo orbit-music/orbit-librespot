@@ -72,8 +72,13 @@ impl From<cpal::SupportedStreamConfigsError> for RodioError {
 }
 
 pub struct RodioSink {
-    rodio_sink: rodio::Sink,
-    _stream: rodio::OutputStream,
+    host: cpal::Host,
+    device: Option<String>,
+    format: AudioFormat,
+    /// Only open while playing. That way a missing device is an error to report instead of a
+    /// panic, each start picks up the current default device, and a paused player lets the
+    /// computer sleep.
+    output: Option<(rodio::Sink, rodio::OutputStream)>,
 }
 
 fn list_formats(device: &cpal::Device) {
@@ -219,28 +224,35 @@ pub fn open(host: cpal::Host, device: Option<String>, format: AudioFormat) -> Ro
         host.id().name()
     );
 
-    let (sink, stream) = create_sink(&host, device, format).unwrap();
-
-    debug!("Rodio sink was created");
     RodioSink {
-        rodio_sink: sink,
-        _stream: stream,
+        host,
+        device,
+        format,
+        output: None,
     }
 }
 
 impl Sink for RodioSink {
     fn start(&mut self) -> SinkResult<()> {
-        self.rodio_sink.play();
+        if self.output.is_none() {
+            self.output = Some(create_sink(&self.host, self.device.clone(), self.format)?);
+            debug!("Rodio sink was created");
+        }
         Ok(())
     }
 
     fn stop(&mut self) -> SinkResult<()> {
-        self.rodio_sink.sleep_until_end();
-        self.rodio_sink.pause();
+        if let Some((sink, _stream)) = self.output.take() {
+            sink.sleep_until_end();
+        }
         Ok(())
     }
 
     fn write(&mut self, packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
+        let (sink, _) = self
+            .output
+            .as_ref()
+            .ok_or_else(|| SinkError::NotConnected("the output is not open".to_string()))?;
         let samples = packet
             .samples()
             .map_err(|e| RodioError::Samples(e.to_string()))?;
@@ -250,12 +262,12 @@ impl Sink for RodioSink {
             SAMPLE_RATE,
             samples_f32,
         );
-        self.rodio_sink.append(source);
+        sink.append(source);
 
         // Chunk sizes seem to be about 256 to 3000 ish items long.
         // Assuming they're on average 1628 then a half second buffer is:
         // 44100 elements --> about 27 chunks
-        while self.rodio_sink.len() > 26 {
+        while sink.len() > 26 {
             // sleep and wait for rodio to drain a bit
             thread::sleep(Duration::from_millis(10));
         }

@@ -39,6 +39,7 @@ pub mod util;
 pub mod version;
 
 pub use config::SessionConfig;
+pub use connection::AuthenticationError as LoginError;
 pub use error::Error;
 pub use file_id::FileId;
 pub use session::Session;

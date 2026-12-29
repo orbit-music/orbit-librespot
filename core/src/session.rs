@@ -3,7 +3,6 @@ use std::{
     future::Future,
     io,
     pin::Pin,
-    process::exit,
     sync::{Arc, OnceLock, RwLock, Weak},
     task::{Context, Poll},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -361,16 +360,18 @@ impl Session {
         );
     }
 
-    fn check_catalogue(attributes: &UserAttributes) {
-        if let Some(account_type) = attributes.get("type") {
-            if account_type != "premium" {
-                error!("librespot does not support {account_type:?} accounts.");
-                info!("Please support Spotify and your artists and sign up for a premium account.");
+    /// Whether Spotify has accepted the login on this session.
+    pub fn is_connected(&self) -> bool {
+        self.0.tx_connection.get().is_some() && !self.is_invalid()
+    }
 
-                // TODO: logout instead of exiting
-                exit(1);
-            }
-        }
+    /// Whether the account has Premium, or `None` until Spotify says, shortly after connecting.
+    ///
+    /// Any account can hold a session and get tokens and metadata. Playing music, and being a
+    /// Connect device, is for Premium only.
+    pub fn is_premium(&self) -> Option<bool> {
+        self.get_user_attribute("type")
+            .map(|account_type| account_type == "premium")
     }
 
     pub fn send_packet(&self, cmd: PacketType, data: Vec<u8>) -> Result<(), Error> {
@@ -595,10 +596,6 @@ impl Session {
     }
 
     pub fn set_user_attribute(&self, key: &str, value: &str) -> Option<String> {
-        let mut dummy_attributes = UserAttributes::new();
-        dummy_attributes.insert(key.to_owned(), value.to_owned());
-        Self::check_catalogue(&dummy_attributes);
-
         self.0
             .data
             .write()
@@ -609,8 +606,6 @@ impl Session {
     }
 
     pub fn set_user_attributes(&self, attributes: UserAttributes) {
-        Self::check_catalogue(&attributes);
-
         self.0
             .data
             .write()
@@ -844,8 +839,6 @@ where
                 }
 
                 trace!("Received product info: {user_attributes:#?}");
-                Session::check_catalogue(&user_attributes);
-
                 session
                     .0
                     .data
@@ -953,5 +946,36 @@ where
         }
 
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_free_account_keeps_its_session() {
+        let session = Session::new(SessionConfig::default(), None);
+        assert_eq!(session.is_premium(), None);
+
+        session.set_user_attribute("type", "free");
+        assert_eq!(session.is_premium(), Some(false));
+        assert!(!session.is_invalid());
+
+        session.set_user_attribute("type", "premium");
+        assert_eq!(session.is_premium(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_session_is_not_connected_before_logging_in() {
+        let session = Session::new(SessionConfig::default(), None);
+        assert!(!session.is_connected());
+        assert!(
+            session
+                .token_provider()
+                .get_token("streaming")
+                .await
+                .is_err()
+        );
     }
 }

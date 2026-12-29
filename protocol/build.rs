@@ -60,6 +60,7 @@ fn compile() {
         proto_dir.join("canvaz.proto"),
         proto_dir.join("canvaz-meta.proto"),
         proto_dir.join("explicit_content_pubsub.proto"),
+        proto_dir.join("identity.proto"),
         proto_dir.join("keyexchange.proto"),
         proto_dir.join("mercury.proto"),
         proto_dir.join("pubsub.proto"),

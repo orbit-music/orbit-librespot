@@ -117,6 +117,8 @@ enum PlayerCommand {
     SetSinkEventCallback(Option<SinkEventCallback>),
     EmitVolumeChangedEvent(u16),
     SetAutoNormaliseAsAlbum(bool),
+    SetBitrate(Bitrate),
+    SetNormalisation(bool),
     EmitSessionDisconnectedEvent {
         connection_id: String,
         user_name: String,
@@ -623,6 +625,16 @@ impl Player {
         self.command(PlayerCommand::SetAutoNormaliseAsAlbum(setting));
     }
 
+    /// Applies to tracks that are loaded from now on.
+    pub fn set_bitrate(&self, bitrate: Bitrate) {
+        self.command(PlayerCommand::SetBitrate(bitrate));
+    }
+
+    /// Applies to tracks that start from now on.
+    pub fn set_normalisation(&self, normalisation: bool) {
+        self.command(PlayerCommand::SetNormalisation(normalisation));
+    }
+
     pub fn emit_filter_explicit_content_changed_event(&self, filter: bool) {
         self.command(PlayerCommand::EmitFilterExplicitContentChangedEvent(filter));
     }
@@ -1011,6 +1023,11 @@ impl PlayerTrackLoader {
         track_uri: SpotifyUri,
         position_ms: u32,
     ) -> Option<PlayerLoadedTrackData> {
+        if self.session.is_premium() == Some(false) {
+            error!("Playing music needs a Premium account");
+            return None;
+        }
+
         let track_id: SpotifyId = match (&track_uri).try_into() {
             Ok(id) => id,
             Err(_) => {
@@ -2377,6 +2394,12 @@ impl PlayerInternal {
                 self.auto_normalise_as_album = setting
             }
 
+            PlayerCommand::SetBitrate(bitrate) => self.config.bitrate = bitrate,
+
+            PlayerCommand::SetNormalisation(normalisation) => {
+                self.config.normalisation = normalisation
+            }
+
             PlayerCommand::EmitSetQueueEvent {
                 context_uri,
                 current_track,
@@ -2544,6 +2567,13 @@ impl fmt::Debug for PlayerCommand {
             PlayerCommand::SetAutoNormaliseAsAlbum(setting) => f
                 .debug_tuple("SetAutoNormaliseAsAlbum")
                 .field(&setting)
+                .finish(),
+            PlayerCommand::SetBitrate(bitrate) => {
+                f.debug_tuple("SetBitrate").field(&bitrate).finish()
+            }
+            PlayerCommand::SetNormalisation(normalisation) => f
+                .debug_tuple("SetNormalisation")
+                .field(&normalisation)
                 .finish(),
             PlayerCommand::EmitFilterExplicitContentChangedEvent(filter) => f
                 .debug_tuple("EmitFilterExplicitContentChangedEvent")

@@ -58,15 +58,21 @@ impl TokenProvider {
         })
     }
 
-    // Not all combinations of scopes and client ID are allowed.
-    // Depending on the client ID currently used, the function may return an error for specific scopes.
-    // In this case get_token_with_client_id() can be used, where an appropriate client ID can be provided.
-    // scopes must be comma-separated
+    /// A token for the session's own client ID, for any kind of account.
+    ///
+    /// It comes from login5, since keymaster has answered 403 to Spotify's client IDs since
+    /// August 2025. login5 takes no scopes: it grants whatever the client ID may do and does not
+    /// say what that is. The comma-separated `scopes` are therefore only a record of what the
+    /// caller needs. login5 also keeps the token and renews it when it expires.
     pub async fn get_token(&self, scopes: &str) -> Result<Token, Error> {
-        let client_id = self.session().client_id();
-        self.get_token_with_client_id(scopes, &client_id).await
+        trace!("Requested token in scopes {scopes:?}, using login5.");
+        self.session().login5().auth_token().await
     }
 
+    /// A token from keymaster for another client ID.
+    ///
+    /// Not all combinations of scopes and client ID are allowed. `scopes` must be
+    /// comma-separated.
     pub async fn get_token_with_client_id(
         &self,
         scopes: &str,

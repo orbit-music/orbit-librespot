@@ -17,6 +17,8 @@
 //! running librespot. Spotify only enables this flow for some client IDs; see
 //! `docs/device-authorization.md`.
 
+mod authorization;
+
 use std::{
     io::{self, BufRead, BufReader, IsTerminal, Write},
     net::{SocketAddr, TcpListener},
@@ -30,6 +32,8 @@ use oauth2::{
     Scope, StandardDeviceAuthorizationResponse, StandardTokenResponse, TokenResponse, TokenUrl,
     basic::BasicClient, basic::BasicTokenType,
 };
+
+pub use authorization::Authorization;
 
 use log::{error, info, trace};
 use thiserror::Error;
@@ -131,6 +135,13 @@ pub enum OAuthError {
         uri: String,
         /// Inner error code
         e: url::ParseError,
+    },
+
+    /// The user declined, or Spotify refused, in the browser.
+    #[error("Spotify did not grant access ({reason})")]
+    Refused {
+        /// Spotify's reason. `access_denied` means the user declined.
+        reason: String,
     },
 
     /// Channel communication failure.
@@ -264,6 +275,7 @@ pub struct OAuthClient {
     redirect_uri: String,
     should_open_url: bool,
     message: String,
+    refusal_message: String,
     client: BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>,
 }
 
@@ -424,6 +436,7 @@ pub struct OAuthClientBuilder {
     scopes: Vec<String>,
     should_open_url: bool,
     message: String,
+    refusal_message: String,
 }
 
 impl OAuthClientBuilder {
@@ -437,6 +450,7 @@ impl OAuthClientBuilder {
             scopes: scopes.into_iter().map(Into::into).collect(),
             should_open_url: false,
             message: String::from("Go back to your terminal :)"),
+            refusal_message: String::from("Spotify did not grant access."),
         }
     }
 
@@ -451,6 +465,12 @@ impl OAuthClientBuilder {
     /// the callback request will be `message`. This is useful to load custom HTMLs to that &str.
     pub fn with_custom_message(mut self, message: &str) -> Self {
         self.message = message.to_string();
+        self
+    }
+
+    /// The page shown in the browser when the user declines. Used by [`OAuthClient::begin`].
+    pub fn with_refusal_message(mut self, message: &str) -> Self {
+        self.refusal_message = message.to_string();
         self
     }
 
@@ -476,6 +496,7 @@ impl OAuthClientBuilder {
             scopes: self.scopes,
             should_open_url: self.should_open_url,
             message: self.message,
+            refusal_message: self.refusal_message,
             redirect_uri: self.redirect_uri,
             client,
         })
